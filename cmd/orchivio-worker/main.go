@@ -125,7 +125,7 @@ func runWorker() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	slog.Info("worker starting", "server", addr, "worker", cfg.WorkerID, "work_dir", cfg.WorkDir, "image", cfg.Image)
-	r := runner.New(cfg, workerv1.NewWorkerServiceClient(conn), sandbox.Podman{Binary: podmanBinary}, time.Now)
+	r := runner.New(cfg, workerv1.NewWorkerServiceClient(conn), sandbox.Podman{Binary: podmanBinary})
 	return r.Loop(ctx)
 }
 

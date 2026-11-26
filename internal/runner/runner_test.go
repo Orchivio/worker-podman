@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -266,7 +267,7 @@ func newEnv(t *testing.T, fn func(ctx context.Context, s sandbox.Spec, stdout, s
 	work := filepath.Join(t.TempDir(), "work")
 	cfg := Config{WorkerID: "w1", WorkDir: work, Image: "img:dev", Network: "orchivio-sandbox",
 		ProxyURL: "http://orchivio-proxy:8090", PollInterval: 10 * time.Millisecond}
-	return &env{srv: srv, sb: sb, runner: New(cfg, dial(t, srv), sb, func() time.Time { return testNow }), work: work, origin: origin}
+	return &env{srv: srv, sb: sb, runner: New(cfg, dial(t, srv), sb), work: work, origin: origin}
 }
 
 func assignment(kind string) *workerv1.RunAssignment {
@@ -686,7 +687,11 @@ func TestWorkerCancelAtStartSkipsSandboxAndGit(t *testing.T) {
 	if n := e.srv.credCalls(); n != 1 {
 		t.Fatalf("credential calls = %d, want 1", n)
 	}
-	if entries, _ := os.ReadDir(filepath.Join(e.work, testRunID)); len(entries) > 0 {
+	entries, err := os.ReadDir(filepath.Join(e.work, testRunID))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if len(entries) > 0 {
 		t.Fatalf("run dir not empty, a clone was made: %v", entries)
 	}
 }

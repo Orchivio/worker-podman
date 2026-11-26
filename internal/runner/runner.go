@@ -75,12 +75,11 @@ type Runner struct {
 	cfg Config
 	srv workerv1.WorkerServiceClient
 	sb  sandbox.Provider
-	now func() time.Time
 }
 
-// New returns a runner; now is injected for credential expiry checks.
-func New(cfg Config, srv workerv1.WorkerServiceClient, sb sandbox.Provider, now func() time.Time) *Runner {
-	return &Runner{cfg: cfg, srv: srv, sb: sb, now: now}
+// New returns a runner.
+func New(cfg Config, srv workerv1.WorkerServiceClient, sb sandbox.Provider) *Runner {
+	return &Runner{cfg: cfg, srv: srv, sb: sb}
 }
 
 // Loop registers the worker and then leases and executes runs until ctx
@@ -367,7 +366,11 @@ func (r *Runner) sandbox(ctx context.Context, a *workerv1.RunAssignment, dir str
 		sbErr = errTimeout
 	}
 	stream.CloseSend()
-	if err := <-recvDone; err != nil && !ev.cancelled {
+	switch err := <-recvDone; {
+	case err == nil || ev.cancelled:
+	case status.Code(err) == codes.Canceled && ctx.Err() != nil: // our own shutdown
+		slog.Info("report events stopped by shutdown", "run", a.GetRunId())
+	default:
 		slog.Error("report events", "run", a.GetRunId(), "error", err)
 	}
 	return ev, sbErr
