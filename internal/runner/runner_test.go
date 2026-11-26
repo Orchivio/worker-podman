@@ -51,8 +51,10 @@ type fakeServer struct {
 	registers  []*workerv1.RegisterRequest
 	leases     []*workerv1.RunAssignment // handed out in order, then nothing
 	completed  chan struct{}
-	// reportErr, if set, ends ReportEvents after the first event.
-	reportErr error
+	// reportErr, if set, ends ReportEvents after the first event;
+	// reportEOFErr instead replaces the final response. Both under mu.
+	reportErr    error
+	reportEOFErr error
 	// credErrAfter, if > 0, fails GetRepoCredentials from that call on.
 	credErrAfter int
 	credErr      error
@@ -80,6 +82,12 @@ func (f *fakeServer) ReportEvents(stream workerv1.WorkerService_ReportEventsServ
 	for {
 		req, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
+			f.mu.Lock()
+			eofErr := f.reportEOFErr
+			f.mu.Unlock()
+			if eofErr != nil {
+				return eofErr
+			}
 			return stream.SendAndClose(&workerv1.ReportEventsResponse{})
 		}
 		if err != nil {
@@ -87,9 +95,10 @@ func (f *fakeServer) ReportEvents(stream workerv1.WorkerService_ReportEventsServ
 		}
 		f.mu.Lock()
 		f.events = append(f.events, req.GetEvent())
+		reportErr := f.reportErr
 		f.mu.Unlock()
-		if f.reportErr != nil {
-			return f.reportErr
+		if reportErr != nil {
+			return reportErr
 		}
 	}
 }
@@ -98,7 +107,7 @@ func (f *fakeServer) GetRepoCredentials(_ context.Context, req *workerv1.GetRepo
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.credWrites = append(f.credWrites, req.GetWrite())
-	if f.credErrAfter > 0 && len(f.credWrites) >= f.credErrAfter {
+	if f.credErrAfter > 0 && len(f.credWrites) >= f.credErrAfter { // under mu
 		return nil, f.credErr
 	}
 	return f.creds, nil
@@ -112,6 +121,18 @@ func (f *fakeServer) CompleteRun(_ context.Context, req *workerv1.CompleteRunReq
 		f.completed <- struct{}{}
 	}
 	return &workerv1.CompleteRunResponse{}, nil
+}
+
+func (f *fakeServer) set(fn func(*fakeServer)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f)
+}
+
+func (f *fakeServer) credCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.credWrites)
 }
 
 func (f *fakeServer) complete(t *testing.T) *workerv1.CompleteRunRequest {
@@ -341,8 +362,8 @@ func TestExecuteTaskPushesAndCompletesPushed(t *testing.T) {
 	if msg := testGit(t, e.origin, "log", "-1", "--format=%s", testBranch); msg != "ORC-1: Fix the thing" {
 		t.Fatalf("commit message = %q", msg)
 	}
-	if !slices.Equal(e.srv.credWrites, []bool{true}) {
-		t.Fatalf("credential writes = %v, want [true]", e.srv.credWrites)
+	if !slices.Equal(e.srv.credWrites, []bool{true, true}) {
+		t.Fatalf("credential writes = %v, want [true true] (initial + before push)", e.srv.credWrites)
 	}
 	if e.sb.spec.Mounts[0].ReadOnly {
 		t.Fatal("task mount must be writable")
@@ -382,7 +403,7 @@ func TestExecuteTaskForbiddenPathFromRepoFileFails(t *testing.T) {
 	}
 }
 
-func TestExecuteRefreshesExpiringCredentialsBeforePush(t *testing.T) {
+func TestExecuteFetchesCredentialsBeforePush(t *testing.T) {
 	e := newEnv(t, changeFile("src/new.go", "package main\n"))
 	e.srv.creds.ExpiresAt = timestamppb.New(testNow.Add(30 * time.Second))
 	got := execute(t, e, assignment("task"))
@@ -610,15 +631,22 @@ func TestLoopRegistersAndExecutesLeasedRun(t *testing.T) {
 	}
 }
 
+func isCancelled(got *workerv1.CompleteRunRequest) bool {
+	return got.GetOutcome() == workerv1.CompleteRunRequest_FAILED && got.GetText() == "cancelled"
+}
+
 func TestWorkerCancelStopsSandbox(t *testing.T) {
 	stopped := make(chan struct{})
 	e := newEnv(t, func(ctx context.Context, _ sandbox.Spec, stdout, _ io.Writer) error {
 		emit(t, stdout, started())
-		<-ctx.Done()
-		close(stopped)
+		select {
+		case <-ctx.Done():
+			close(stopped)
+		case <-time.After(5 * time.Second): // broken cancel fails fast
+		}
 		return ctx.Err()
 	})
-	e.srv.reportErr = status.Error(codes.Canceled, "run cancelled")
+	e.srv.set(func(f *fakeServer) { f.reportErr = status.Error(codes.Canceled, "run cancelled") })
 	execute(t, e, assignment("task"))
 	select {
 	case <-stopped:
@@ -628,11 +656,14 @@ func TestWorkerCancelStopsSandbox(t *testing.T) {
 }
 
 func TestWorkerCancelStopsBeforePush(t *testing.T) {
+	// Fresh, non-expiring credentials: the flag set after the sandbox ended
+	// must still be seen by the credential call right before the push.
 	e := newEnv(t, changeFile("src/new.go", "package main\n"))
-	e.srv.creds.ExpiresAt = timestamppb.New(testNow.Add(30 * time.Second))
-	e.srv.credErrAfter, e.srv.credErr = 2, status.Error(codes.FailedPrecondition, "run cancelled")
+	e.srv.set(func(f *fakeServer) {
+		f.credErrAfter, f.credErr = 2, status.Error(codes.FailedPrecondition, "run cancelled")
+	})
 	got := execute(t, e, assignment("task"))
-	if got.GetOutcome() != workerv1.CompleteRunRequest_FAILED || got.GetText() != "cancelled" {
+	if !isCancelled(got) {
 		t.Fatalf("complete = %v", got)
 	}
 	if originHas(e.origin, "refs/heads/"+testBranch) {
@@ -645,13 +676,18 @@ func TestWorkerCancelAtStartSkipsSandboxAndGit(t *testing.T) {
 		t.Error("sandbox started for a cancelled run")
 		return nil
 	})
-	e.srv.credErrAfter, e.srv.credErr = 1, status.Error(codes.FailedPrecondition, "run cancelled")
+	e.srv.set(func(f *fakeServer) {
+		f.credErrAfter, f.credErr = 1, status.Error(codes.FailedPrecondition, "run cancelled")
+	})
 	got := execute(t, e, assignment("task"))
-	if got.GetOutcome() != workerv1.CompleteRunRequest_FAILED || got.GetText() != "cancelled" {
+	if !isCancelled(got) {
 		t.Fatalf("complete = %v", got)
 	}
-	if len(e.srv.credWrites) != 1 {
-		t.Fatalf("credential calls = %d, want 1", len(e.srv.credWrites))
+	if n := e.srv.credCalls(); n != 1 {
+		t.Fatalf("credential calls = %d, want 1", n)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(e.work, testRunID)); len(entries) > 0 {
+		t.Fatalf("run dir not empty, a clone was made: %v", entries)
 	}
 }
 
@@ -661,12 +697,54 @@ func TestWorkerReportsCancelledState(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	})
-	e.srv.reportErr = status.Error(codes.Canceled, "run cancelled")
+	e.srv.set(func(f *fakeServer) { f.reportErr = status.Error(codes.Canceled, "run cancelled") })
 	got := execute(t, e, assignment("task"))
-	if got.GetOutcome() != workerv1.CompleteRunRequest_FAILED || got.GetText() != "cancelled" {
+	if !isCancelled(got) {
 		t.Fatalf("complete = %v", got)
 	}
 	if originHas(e.origin, "refs/heads/"+testBranch) {
 		t.Fatal("cancelled run pushed a branch")
+	}
+}
+
+func TestWorkerFinalCanceledResponseSkipsPush(t *testing.T) {
+	e := newEnv(t, changeFile("src/new.go", "package main\n"))
+	e.srv.set(func(f *fakeServer) { f.reportEOFErr = status.Error(codes.Canceled, "run cancelled") })
+	got := execute(t, e, assignment("task"))
+	if !isCancelled(got) {
+		t.Fatalf("complete = %v", got)
+	}
+	if originHas(e.origin, "refs/heads/"+testBranch) {
+		t.Fatal("cancelled run pushed a branch")
+	}
+	if n := e.srv.credCalls(); n != 1 {
+		t.Fatalf("credential calls = %d, want 1 (none after the signal)", n)
+	}
+}
+
+func TestWorkerOtherStreamErrorStillCompletes(t *testing.T) {
+	e := newEnv(t, changeFile("src/new.go", "package main\n"))
+	e.srv.set(func(f *fakeServer) { f.reportEOFErr = status.Error(codes.Unavailable, "gone") })
+	got := execute(t, e, assignment("task"))
+	if got.GetOutcome() != workerv1.CompleteRunRequest_PUSHED {
+		t.Fatalf("complete = %v", got)
+	}
+}
+
+func TestWorkerShutdownIsNotCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e := newEnv(t, func(c context.Context, _ sandbox.Spec, stdout, _ io.Writer) error {
+		emit(t, stdout, started())
+		cancel() // SIGTERM: the worker's own context ends
+		<-c.Done()
+		return c.Err()
+	})
+	if err := e.runner.Execute(ctx, assignment("task")); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	got := e.srv.complete(t)
+	if got.GetOutcome() != workerv1.CompleteRunRequest_FAILED || got.GetText() != "worker stopped" {
+		t.Fatalf("complete = %v", got)
 	}
 }

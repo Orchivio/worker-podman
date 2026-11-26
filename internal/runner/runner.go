@@ -45,7 +45,6 @@ const (
 	apiKeyPlaceholder  = "orchivio-proxy-placeholder"
 	proxyHost          = "orchivio-proxy"
 	defaultMaxDuration = 30 * time.Minute
-	credentialMargin   = time.Minute
 	completeTimeout    = 30 * time.Second
 	maxLineBytes       = 10 << 20
 	logSnippetBytes    = 200
@@ -187,7 +186,7 @@ func (r *Runner) run(ctx context.Context, a *workerv1.RunAssignment, dir string)
 		slog.Error("sandbox setup", "run", a.GetRunId(), "error", sbErr)
 		return failed(msgInternal)
 	}
-	return r.outcome(ctx, a, repos, creds, ev, sbErr)
+	return r.outcome(ctx, a, repos, ev, sbErr)
 }
 
 // errCancelled means the server flagged the run for cancellation.
@@ -204,7 +203,7 @@ func (r *Runner) credentials(ctx context.Context, a *workerv1.RunAssignment) (*p
 	return creds, err
 }
 
-func (r *Runner) outcome(ctx context.Context, a *workerv1.RunAssignment, repos []preparedRepo, creds *pluginv1.RepoCredentials, ev *observed, sbErr error) *workerv1.CompleteRunRequest {
+func (r *Runner) outcome(ctx context.Context, a *workerv1.RunAssignment, repos []preparedRepo, ev *observed, sbErr error) *workerv1.CompleteRunRequest {
 	res := func() *workerv1.CompleteRunRequest {
 		switch {
 		case ev.cancelled:
@@ -225,7 +224,7 @@ func (r *Runner) outcome(ctx context.Context, a *workerv1.RunAssignment, repos [
 		case a.GetKind() == kindQuestion:
 			return answered(ev.finished.GetText())
 		}
-		return r.push(ctx, a, repos, creds, ev.finished.GetText())
+		return r.push(ctx, a, repos, ev.finished.GetText())
 	}()
 	res.SessionId = ev.sessionID
 	return res
@@ -240,9 +239,12 @@ func agentFailure(text string) string {
 
 // push runs the guarded push step for every repo. At least one push →
 // PUSHED; no changes anywhere → ANSWERED; any violation → FAILED.
-func (r *Runner) push(ctx context.Context, a *workerv1.RunAssignment, repos []preparedRepo, creds *pluginv1.RepoCredentials, text string) *workerv1.CompleteRunRequest {
-	if needsRefresh(creds, repos, r.now().Add(credentialMargin)) {
-		fresh, err := r.credentials(ctx, a)
+func (r *Runner) push(ctx context.Context, a *workerv1.RunAssignment, repos []preparedRepo, text string) *workerv1.CompleteRunRequest {
+	pushed := map[string]string{}
+	for _, repo := range repos {
+		// Fetched fresh before every repo: tokens never expire mid-push and
+		// a cancel flagged since the sandbox ended stops us here.
+		creds, err := r.credentials(ctx, a)
 		if errors.Is(err, errCancelled) {
 			return failed(msgCancelled)
 		}
@@ -250,10 +252,6 @@ func (r *Runner) push(ctx context.Context, a *workerv1.RunAssignment, repos []pr
 			slog.Error("refresh repo credentials", "run", a.GetRunId(), "error", err)
 			return failed(msgCredentials)
 		}
-		creds = fresh
-	}
-	pushed := map[string]string{}
-	for _, repo := range repos {
 		repoCreds := forRepo(creds, repo.slug)
 		remote, err := cloneURL(creds.GetCloneUrls()[repo.slug], repoCreds)
 		if err != nil {
@@ -354,7 +352,8 @@ func (r *Runner) sandbox(ctx context.Context, a *workerv1.RunAssignment, dir str
 	recvDone := make(chan error, 1)
 	go func() {
 		err := stream.RecvMsg(&workerv1.ReportEventsResponse{})
-		if status.Code(err) == codes.Canceled {
+		// Canceled with a dead parent ctx is our own shutdown, not the server.
+		if status.Code(err) == codes.Canceled && ctx.Err() == nil {
 			ev.cancelled = true // read only after <-recvDone
 			stop()
 		}
@@ -453,7 +452,11 @@ func (r *Runner) forward(stream workerv1.WorkerService_ReportEventsClient, runID
 		ev.note(e)
 		if sending {
 			if err := stream.Send(&workerv1.ReportEventsRequest{RunId: runID, WorkerId: r.cfg.WorkerID, Event: e}); err != nil {
-				slog.Error("send agent event", "run", runID, "error", err)
+				level := slog.LevelError
+				if errors.Is(err, io.EOF) || status.Code(err) == codes.Canceled {
+					level = slog.LevelDebug // stream ended by the server, e.g. cancel
+				}
+				slog.Log(context.Background(), level, "send agent event", "run", runID, "error", err)
 				sending = false
 			}
 		}
