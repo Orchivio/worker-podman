@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -52,6 +54,7 @@ const (
 	msgTimeout     = "run exceeded max duration"
 	msgAdapter     = "runtime adapter failed"
 	msgStopped     = "worker stopped"
+	msgCancelled   = "cancelled"
 	msgCredentials = "repository credentials unavailable"
 	msgPrepare     = "repository preparation failed"
 	msgInternal    = "internal worker error"
@@ -164,6 +167,9 @@ func (r *Runner) run(ctx context.Context, a *workerv1.RunAssignment, dir string)
 		return failed(fmt.Sprintf("unsupported run kind %q", a.GetKind()))
 	}
 	creds, err := r.credentials(ctx, a)
+	if errors.Is(err, errCancelled) {
+		return failed(msgCancelled)
+	}
 	if err != nil {
 		slog.Error("get repo credentials", "run", a.GetRunId(), "error", err)
 		return failed(msgCredentials)
@@ -184,14 +190,27 @@ func (r *Runner) run(ctx context.Context, a *workerv1.RunAssignment, dir string)
 	return r.outcome(ctx, a, repos, creds, ev, sbErr)
 }
 
+// errCancelled means the server flagged the run for cancellation.
+var errCancelled = errors.New("runner: run cancelled by server")
+
+// credentials maps the server's FailedPrecondition (run marked for
+// cancellation) to errCancelled.
 func (r *Runner) credentials(ctx context.Context, a *workerv1.RunAssignment) (*pluginv1.RepoCredentials, error) {
-	return r.srv.GetRepoCredentials(ctx, &workerv1.GetRepoCredentialsRequest{
+	creds, err := r.srv.GetRepoCredentials(ctx, &workerv1.GetRepoCredentialsRequest{
 		RunId: a.GetRunId(), WorkerId: r.cfg.WorkerID, Write: a.GetKind() == kindTask})
+	if status.Code(err) == codes.FailedPrecondition {
+		return nil, errCancelled
+	}
+	return creds, err
 }
 
 func (r *Runner) outcome(ctx context.Context, a *workerv1.RunAssignment, repos []preparedRepo, creds *pluginv1.RepoCredentials, ev *observed, sbErr error) *workerv1.CompleteRunRequest {
 	res := func() *workerv1.CompleteRunRequest {
 		switch {
+		case ev.cancelled:
+			// The worker proto has no CANCELLED outcome; the server maps
+			// any outcome of a flagged run to cancelled.
+			return failed(msgCancelled)
 		case ctx.Err() != nil:
 			return failed(msgStopped)
 		case errors.Is(sbErr, errTimeout):
@@ -224,6 +243,9 @@ func agentFailure(text string) string {
 func (r *Runner) push(ctx context.Context, a *workerv1.RunAssignment, repos []preparedRepo, creds *pluginv1.RepoCredentials, text string) *workerv1.CompleteRunRequest {
 	if needsRefresh(creds, repos, r.now().Add(credentialMargin)) {
 		fresh, err := r.credentials(ctx, a)
+		if errors.Is(err, errCancelled) {
+			return failed(msgCancelled)
+		}
 		if err != nil {
 			slog.Error("refresh repo credentials", "run", a.GetRunId(), "error", err)
 			return failed(msgCredentials)
@@ -324,8 +346,20 @@ func (r *Runner) sandbox(ctx context.Context, a *workerv1.RunAssignment, dir str
 	wg.Go(func() { r.forward(stream, a.GetRunId(), outR, ev) })
 	wg.Go(func() { writeRawLog(rawLog, a.GetRunId(), errR) })
 
-	runCtx, cancel := context.WithTimeout(ctx, spec.sandbox.Timeout)
+	stopCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	runCtx, cancel := context.WithTimeout(stopCtx, spec.sandbox.Timeout)
 	defer cancel()
+	// A server-side Canceled ends the stream; stop the sandbox right away.
+	recvDone := make(chan error, 1)
+	go func() {
+		err := stream.RecvMsg(&workerv1.ReportEventsResponse{})
+		if status.Code(err) == codes.Canceled {
+			ev.cancelled = true // read only after <-recvDone
+			stop()
+		}
+		recvDone <- err
+	}()
 	sbErr := r.sb.Run(runCtx, spec.sandbox, outW, errW)
 	outW.Close()
 	errW.Close()
@@ -333,7 +367,8 @@ func (r *Runner) sandbox(ctx context.Context, a *workerv1.RunAssignment, dir str
 	if errors.Is(sbErr, sandbox.ErrTimeout) || (ctx.Err() == nil && errors.Is(runCtx.Err(), context.DeadlineExceeded)) {
 		sbErr = errTimeout
 	}
-	if _, err := stream.CloseAndRecv(); err != nil {
+	stream.CloseSend()
+	if err := <-recvDone; err != nil && !ev.cancelled {
 		slog.Error("report events", "run", a.GetRunId(), "error", err)
 	}
 	return ev, sbErr
@@ -380,6 +415,7 @@ func (r *Runner) spec(a *workerv1.RunAssignment, repos []preparedRepo) runSpecs 
 // observed is what the runner remembers from the event stream.
 type observed struct {
 	sessionID, question string
+	cancelled           bool
 	finished            *pluginv1.AgentEvent
 }
 
