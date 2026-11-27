@@ -85,18 +85,17 @@ func withOAuthBeta(h http.Header) {
 	h.Set("anthropic-beta", strings.Join(append(tokens, oauthBetaValue), ","))
 }
 
-// New returns the proxy handler. cfg must be valid (see Validate).
-func New(cfg Config) http.Handler {
-	allowed := make(map[string]bool, len(cfg.AllowConnect))
-	for _, a := range cfg.AllowConnect {
+func allowSet(entries []string) map[string]bool {
+	allowed := make(map[string]bool, len(entries))
+	for _, a := range entries {
 		allowed[strings.ToLower(a)] = true
 	}
-	transport := cfg.Transport
-	if transport == nil {
-		transport = http.DefaultTransport.(*http.Transport).Clone()
-	}
-	routes := newRouteHandlers(cfg.Routes, transport)
-	rp := &httputil.ReverseProxy{
+	return allowed
+}
+
+// newUpstreamProxy injects the model API credential and forwards to cfg.Upstream.
+func newUpstreamProxy(cfg Config, transport http.RoundTripper) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
 		FlushInterval: -1,
 		Transport:     transport,
 		ErrorLog:      ErrorLogger(),
@@ -115,6 +114,17 @@ func New(cfg Config) http.Handler {
 			withOAuthBeta(h)
 		},
 	}
+}
+
+// New returns the proxy handler. cfg must be valid (see Validate).
+func New(cfg Config) http.Handler {
+	allowed := allowSet(cfg.AllowConnect)
+	transport := cfg.Transport
+	if transport == nil {
+		transport = http.DefaultTransport.(*http.Transport).Clone()
+	}
+	routes := newRouteHandlers(cfg.Routes, transport)
+	rp := newUpstreamProxy(cfg, transport)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodConnect:

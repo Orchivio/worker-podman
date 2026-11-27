@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"testing"
 
 	"github.com/orchivio/worker-podman/internal/proxy"
@@ -90,12 +89,23 @@ func TestRouteJoinsBasePath(t *testing.T) {
 }
 
 func TestRouteCannotEscapeBasePath(t *testing.T) {
-	for _, p := range []string{"/routes/nexus/../../etc", "/routes/nexus/%2e%2e/x", "/routes/nexus/%2e%2e/%2E%2e/etc", "/routes/nexus/a%2F..%2F..%2Fetc"} {
-		h, seen := routeFixture(t, "/repository/maven/", nil)
-		rec := doRoute(h, p, nil)
-		if rec.Code == http.StatusOK && !strings.HasPrefix(seen.path, "/repository/maven/") {
-			t.Errorf("%s reached %q", p, seen.path)
-		}
+	cases := map[string]string{
+		"/routes/nexus/../../etc":         "/repository/maven/etc",
+		"/routes/nexus/%2e%2e/x":          "/repository/maven/x",
+		"/routes/nexus/%2e%2e/%2E%2e/etc": "/repository/maven/etc",
+		"/routes/nexus/a%2F..%2F..%2Fetc": "/repository/maven/etc",
+	}
+	for in, want := range cases {
+		t.Run(in, func(t *testing.T) {
+			h, seen := routeFixture(t, "/repository/maven/", nil)
+			rec := doRoute(h, in, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d", rec.Code)
+			}
+			if seen.path != want {
+				t.Fatalf("target path = %q, want %q", seen.path, want)
+			}
+		})
 	}
 }
 
