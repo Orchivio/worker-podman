@@ -171,6 +171,9 @@ func TestValidateRejectsBadRoutes(t *testing.T) {
 		"unknown auth":   {Name: "nexus", URL: "https://x.example/", Auth: &proxy.Auth{Type: "digest", Secret: "s"}},
 		"userinfo":       {Name: "nexus", URL: "https://u:p@x.example/"},
 		"no host":        {Name: "nexus", URL: "https:///x"},
+		"query":          {Name: "nexus", URL: "https://x.example/?a=1"},
+		"empty query":    {Name: "nexus", URL: "https://x.example/?"},
+		"fragment":       {Name: "nexus", URL: "https://x.example/#f"},
 	}
 	for name, r := range cases {
 		t.Run(name, func(t *testing.T) {

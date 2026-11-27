@@ -48,6 +48,9 @@ func validateRoute(r Route) error {
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
 		return fmt.Errorf("proxy: route %q: url must be https with host and no userinfo", r.Name)
 	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("proxy: route %q: url must not contain query or fragment", r.Name)
+	}
 	if r.Auth == nil {
 		return nil
 	}
