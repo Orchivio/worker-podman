@@ -97,30 +97,11 @@ func (a *Auth) apply(h http.Header) {
 // newRouteProxy builds the reverse proxy for one validated route.
 func newRouteProxy(r Route, transport http.RoundTripper) *httputil.ReverseProxy {
 	target, _ := url.Parse(r.URL) // validated
-	base := strings.TrimSuffix(target.Path, "/")
-	rawBase := strings.TrimSuffix(target.EscapedPath(), "/")
 	return &httputil.ReverseProxy{
 		FlushInterval: -1,
 		Transport:     transport,
 		ErrorLog:      ErrorLogger(),
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			// serveRoute rejected dot segments; the escaped remainder is
-			// forwarded as sent, so %2F and a trailing slash survive.
-			rest, _ := routeRest(pr.In.URL, r.Name)
-			if rest == "" {
-				rest = "/"
-			}
-			decoded, _ := url.PathUnescape(rest)
-			out := pr.Out.URL
-			out.Scheme, out.Host = target.Scheme, target.Host
-			out.Path, out.RawPath = base+decoded, rawBase+rest
-			out.RawQuery = pr.In.URL.RawQuery
-			pr.Out.Host = target.Host
-			if r.Auth != nil && r.Auth.Type == AuthHeader {
-				pr.Out.Header.Del(r.Auth.HeaderName)
-			}
-			r.Auth.apply(pr.Out.Header)
-		},
+		Rewrite:       rewriteRoute(r, target),
 		ModifyResponse: func(resp *http.Response) error {
 			slog.Info("route request", "route", r.Name, "method", resp.Request.Method, "status", resp.StatusCode)
 			return nil
@@ -129,6 +110,31 @@ func newRouteProxy(r Route, transport http.RoundTripper) *httputil.ReverseProxy 
 			slog.Error("route request failed", "route", r.Name, "method", req.Method, "status", http.StatusBadGateway)
 			w.WriteHeader(http.StatusBadGateway)
 		},
+	}
+}
+
+// rewriteRoute points a /routes/<name>/<rest> request at the route's target
+// and swaps in the route's credential.
+func rewriteRoute(r Route, target *url.URL) func(*httputil.ProxyRequest) {
+	base := strings.TrimSuffix(target.Path, "/")
+	rawBase := strings.TrimSuffix(target.EscapedPath(), "/")
+	return func(pr *httputil.ProxyRequest) {
+		// serveRoute rejected dot segments; the escaped remainder is
+		// forwarded as sent, so %2F and a trailing slash survive.
+		rest, _ := routeRest(pr.In.URL, r.Name)
+		if rest == "" {
+			rest = "/"
+		}
+		decoded, _ := url.PathUnescape(rest)
+		out := pr.Out.URL
+		out.Scheme, out.Host = target.Scheme, target.Host
+		out.Path, out.RawPath = base+decoded, rawBase+rest
+		out.RawQuery = pr.In.URL.RawQuery
+		pr.Out.Host = target.Host
+		if r.Auth != nil && r.Auth.Type == AuthHeader {
+			pr.Out.Header.Del(r.Auth.HeaderName)
+		}
+		r.Auth.apply(pr.Out.Header)
 	}
 }
 

@@ -183,6 +183,11 @@ func connect(w http.ResponseWriter, r *http.Request, allowed map[string]bool, lo
 		target.Close()
 		return
 	}
+	tunnel(client, buf, target)
+}
+
+// tunnel confirms the CONNECT and copies both ways until one side ends.
+func tunnel(client net.Conn, buf io.Reader, target net.Conn) {
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		client.Close()
 		target.Close()
