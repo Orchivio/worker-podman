@@ -11,9 +11,10 @@ import (
 )
 
 type seenRequest struct {
-	header http.Header
-	path   string
-	query  string
+	header  http.Header
+	path    string
+	rawPath string // escaped form, as sent on the wire
+	query   string
 }
 
 // routeFixture starts a TLS target and a proxy with one route "nexus".
@@ -23,6 +24,7 @@ func routeFixture(t *testing.T, base string, auth *proxy.Auth) (http.Handler, *s
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen.header = r.Header.Clone()
 		seen.path = r.URL.Path
+		seen.rawPath = r.URL.EscapedPath()
 		seen.query = r.URL.RawQuery
 		w.Write([]byte("target"))
 	}))
@@ -88,24 +90,51 @@ func TestRouteJoinsBasePath(t *testing.T) {
 	}
 }
 
-func TestRouteCannotEscapeBasePath(t *testing.T) {
-	cases := map[string]string{
-		"/routes/nexus/../../etc":         "/repository/maven/etc",
-		"/routes/nexus/%2e%2e/x":          "/repository/maven/x",
-		"/routes/nexus/%2e%2e/%2E%2e/etc": "/repository/maven/etc",
-		"/routes/nexus/a%2F..%2F..%2Fetc": "/repository/maven/etc",
+func TestRouteRejectsDotSegments(t *testing.T) {
+	cases := []string{
+		"/routes/nexus/../../etc",
+		"/routes/nexus/%2e%2e/x",
+		"/routes/nexus/%2e%2e/%2E%2e/etc",
+		"/routes/nexus/a%2F..%2F..%2Fetc",
+		"/routes/nexus/a/./b",
+		"/routes/nexus/a/..%5C..%5Cetc",
+		"/routes/nexus%2F..%2Fx",
 	}
-	for in, want := range cases {
+	for _, in := range cases {
 		t.Run(in, func(t *testing.T) {
 			h, seen := routeFixture(t, "/repository/maven/", nil)
 			rec := doRoute(h, in, nil)
-			if rec.Code != http.StatusOK {
-				t.Fatalf("status = %d", rec.Code)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", rec.Code)
 			}
-			if seen.path != want {
-				t.Fatalf("target path = %q, want %q", seen.path, want)
+			if seen.header != nil {
+				t.Fatalf("target was hit with path %q", seen.path)
 			}
 		})
+	}
+}
+
+func TestRouteKeepsTrailingSlash(t *testing.T) {
+	h, seen := routeFixture(t, "/repository/maven/", nil)
+	doRoute(h, "/routes/nexus/org/", nil)
+	if seen.path != "/repository/maven/org/" {
+		t.Fatalf("path = %q", seen.path)
+	}
+}
+
+func TestRouteKeepsEscapedSlash(t *testing.T) {
+	h, seen := routeFixture(t, "/repository/npm/", nil)
+	doRoute(h, "/routes/nexus/@scope%2Fpkg", nil)
+	if seen.rawPath != "/repository/npm/@scope%2Fpkg" {
+		t.Fatalf("raw path = %q", seen.rawPath)
+	}
+}
+
+func TestRouteBareNameHitsBase(t *testing.T) {
+	h, seen := routeFixture(t, "/repository/maven", nil)
+	doRoute(h, "/routes/nexus", nil)
+	if seen.path != "/repository/maven/" {
+		t.Fatalf("path = %q", seen.path)
 	}
 }
 

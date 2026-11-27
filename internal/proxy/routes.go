@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"path"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -95,17 +95,22 @@ func (a *Auth) apply(h http.Header) {
 func newRouteProxy(r Route, transport http.RoundTripper) *httputil.ReverseProxy {
 	target, _ := url.Parse(r.URL) // validated
 	base := strings.TrimSuffix(target.Path, "/")
+	rawBase := strings.TrimSuffix(target.EscapedPath(), "/")
 	return &httputil.ReverseProxy{
 		FlushInterval: -1,
 		Transport:     transport,
 		ErrorLog:      ErrorLogger(),
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			// The decoded path is cleaned, then Path and RawPath are set
-			// together so no encoded ".." survives to the target.
-			rest := path.Clean("/" + strings.TrimPrefix(pr.In.URL.Path, routesPrefix+r.Name))
+			// serveRoute rejected dot segments; the escaped remainder is
+			// forwarded as sent, so %2F and a trailing slash survive.
+			rest, _ := routeRest(pr.In.URL, r.Name)
+			if rest == "" {
+				rest = "/"
+			}
+			decoded, _ := url.PathUnescape(rest)
 			out := pr.Out.URL
 			out.Scheme, out.Host = target.Scheme, target.Host
-			out.Path, out.RawPath = base+rest, ""
+			out.Path, out.RawPath = base+decoded, rawBase+rest
 			out.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = target.Host
 			if r.Auth != nil && r.Auth.Type == AuthHeader {
@@ -140,5 +145,28 @@ func serveRoute(w http.ResponseWriter, r *http.Request, handlers map[string]*htt
 		http.NotFound(w, r)
 		return
 	}
+	if _, ok := routeRest(r.URL, name); !ok {
+		http.Error(w, "bad route path", http.StatusBadRequest)
+		return
+	}
 	rp.ServeHTTP(w, r)
+}
+
+// routeRest returns the escaped path after /routes/<name>. ok is false when
+// the remainder is malformed or has a "." or ".." segment once decoded, with
+// "/" and backslash as separators, so %2e, %2F and %5C cannot smuggle one through.
+func routeRest(u *url.URL, name string) (string, bool) {
+	rest, ok := strings.CutPrefix(u.EscapedPath(), routesPrefix+name)
+	if !ok || (rest != "" && rest[0] != '/') {
+		return "", false
+	}
+	decoded, err := url.PathUnescape(rest)
+	if err != nil {
+		return "", false
+	}
+	segments := strings.FieldsFunc(decoded, func(c rune) bool { return c == '/' || c == '\\' })
+	if slices.Contains(segments, ".") || slices.Contains(segments, "..") {
+		return "", false
+	}
+	return rest, true
 }
