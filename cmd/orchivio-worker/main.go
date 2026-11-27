@@ -3,8 +3,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,6 +28,8 @@ import (
 const (
 	defaultProxyAddr = ":8090"
 	defaultUpstream  = "https://api.anthropic.com"
+
+	healthcheckTimeout = time.Second
 
 	readHeaderTimeout = 10 * time.Second
 
@@ -53,13 +57,18 @@ func main() {
 			slog.Error("worker failed", "error", err)
 			os.Exit(1)
 		}
+	case "healthcheck":
+		if err := runHealthcheck(); err != nil {
+			slog.Error("healthcheck failed", "error", err)
+			os.Exit(1)
+		}
 	default:
 		usage()
 	}
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: orchivio-worker proxy|run")
+	fmt.Fprintln(os.Stderr, "usage: orchivio-worker proxy|run|healthcheck")
 	os.Exit(2)
 }
 
@@ -79,6 +88,9 @@ func runProxy() error {
 			cfg.AllowConnect = append(cfg.AllowConnect, a)
 		}
 	}
+	if cfg.Routes, err = parseRoutes(os.Getenv("ORCHIVIO_PROXY_ROUTES")); err != nil {
+		return err
+	}
 	if err := proxy.Validate(cfg); err != nil {
 		return err
 	}
@@ -91,6 +103,36 @@ func runProxy() error {
 		ErrorLog:          proxy.ErrorLogger(),
 	}
 	return srv.ListenAndServe()
+}
+
+// parseRoutes decodes the ORCHIVIO_PROXY_ROUTES JSON array; empty means none.
+func parseRoutes(raw string) ([]proxy.Route, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var routes []proxy.Route
+	if err := json.Unmarshal([]byte(raw), &routes); err != nil {
+		return nil, fmt.Errorf("parse ORCHIVIO_PROXY_ROUTES: %w", err)
+	}
+	return routes, nil
+}
+
+// runHealthcheck probes the local proxy's /healthz (used as container HEALTHCHECK).
+func runHealthcheck() error {
+	_, port, err := net.SplitHostPort(envOr("ORCHIVIO_PROXY_ADDR", defaultProxyAddr))
+	if err != nil {
+		return fmt.Errorf("parse ORCHIVIO_PROXY_ADDR: %w", err)
+	}
+	client := &http.Client{Timeout: healthcheckTimeout}
+	resp, err := client.Get("http://127.0.0.1:" + port + "/healthz")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthz status %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func runWorker() error {

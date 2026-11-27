@@ -27,6 +27,8 @@ type Config struct {
 	APIKey       string   // sent as x-api-key
 	OAuthToken   string   // sent as Authorization: Bearer
 	AllowConnect []string // exact host:port entries for CONNECT
+	Routes       []Route
+	Transport    http.RoundTripper // nil: clone of http.DefaultTransport (honours HTTPS_PROXY)
 }
 
 // ErrorLogger routes net/http error logs (which may contain request details)
@@ -46,7 +48,7 @@ func Validate(cfg Config) error {
 	if (cfg.APIKey == "") == (cfg.OAuthToken == "") {
 		return errors.New("proxy: exactly one of API key and OAuth token must be set")
 	}
-	return nil
+	return validateRoutes(cfg.Routes)
 }
 
 func validScheme(u *url.URL) bool {
@@ -89,8 +91,14 @@ func New(cfg Config) http.Handler {
 	for _, a := range cfg.AllowConnect {
 		allowed[strings.ToLower(a)] = true
 	}
+	transport := cfg.Transport
+	if transport == nil {
+		transport = http.DefaultTransport.(*http.Transport).Clone()
+	}
+	routes := newRouteHandlers(cfg.Routes, transport)
 	rp := &httputil.ReverseProxy{
 		FlushInterval: -1,
+		Transport:     transport,
 		ErrorLog:      ErrorLogger(),
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(cfg.Upstream)
@@ -111,6 +119,10 @@ func New(cfg Config) http.Handler {
 		switch {
 		case r.Method == http.MethodConnect:
 			connect(w, r, allowed)
+		case !r.URL.IsAbs() && r.URL.Path == healthPath:
+			io.WriteString(w, "ok")
+		case !r.URL.IsAbs() && strings.HasPrefix(r.URL.Path, routesPrefix):
+			serveRoute(w, r, routes)
 		case r.URL.IsAbs() && !strings.EqualFold(r.URL.Host, cfg.Upstream.Host):
 			http.Error(w, "forbidden", http.StatusForbidden)
 		default:
