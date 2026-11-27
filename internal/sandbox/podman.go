@@ -17,6 +17,8 @@ import (
 const (
 	pidsLimit   = "--pids-limit=512"
 	memoryLimit = "--memory=4g"
+	// proxyMemoryLimit caps the per-run proxy, which only relays traffic.
+	proxyMemoryLimit = "--memory=256m"
 	// removeTimeout bounds best-effort cleanup, which runs after the run context is done.
 	removeTimeout = 30 * time.Second
 	// waitDelay bounds how long Wait blocks on pipes after the CLI was killed.
@@ -96,6 +98,8 @@ func (p Podman) StartProxy(ctx context.Context, s ProxySpec) error {
 		return errors.New("sandbox: proxy name, network, egress network and image are required")
 	}
 	if out, err := p.command(ctx, "network", "create", "--internal", s.Network).CombinedOutput(); err != nil {
+		// podman may have created it before ctx was cancelled.
+		p.cleanup(ctx, "network", "rm", "-f", s.Network)
 		return fmt.Errorf("sandbox: create network %s: %w: %s", s.Network, err, bytes.TrimSpace(out))
 	}
 	if err := p.startProxy(ctx, s); err != nil {
@@ -122,7 +126,7 @@ func (p Podman) startProxy(ctx context.Context, s ProxySpec) error {
 func proxyArgs(s ProxySpec) []string {
 	args := []string{"run", "-d", "--name", s.Name,
 		"--network", s.Network + ":alias=" + ProxyAlias, "--network", s.EgressNetwork,
-		"--cap-drop=ALL", "--security-opt=no-new-privileges", "--http-proxy=false"}
+		"--cap-drop=ALL", "--security-opt=no-new-privileges", pidsLimit, proxyMemoryLimit, "--http-proxy=false"}
 	for _, k := range slices.Sorted(maps.Keys(s.Env)) {
 		args = append(args, "-e", k)
 	}

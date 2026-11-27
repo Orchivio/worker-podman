@@ -136,7 +136,7 @@ func TestStartProxyArgs(t *testing.T) {
 		{"network", "create", "--internal", "orchivio-net-r1"},
 		{"run", "-d", "--name", "orchivio-proxy-r1", "--network", "orchivio-net-r1:alias=orchivio-proxy",
 			"--network", "orchivio-egress", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-			"--http-proxy=false", "-e", "ANTHROPIC_API_KEY", "-v", "/h/ca:/ca:ro", "worker:dev", "proxy"},
+			"--pids-limit=512", "--memory=256m", "--http-proxy=false", "-e", "ANTHROPIC_API_KEY", "-v", "/h/ca:/ca:ro", "worker:dev", "proxy"},
 		{"exec", "orchivio-proxy-r1", "orchivio-worker", "healthcheck"},
 	}
 	if !slices.EqualFunc(f.calls, want, slices.Equal) {
@@ -187,8 +187,10 @@ func TestStartProxyStopsWhenNetworkCreateFails(t *testing.T) {
 	if err := f.podman().StartProxy(context.Background(), proxySpec()); err == nil {
 		t.Fatal("want error when network create fails")
 	}
-	if len(f.calls) != 1 {
-		t.Fatalf("calls = %q, want only network create", f.calls)
+	// the CLI may have created the network before ctx was cancelled
+	want := [][]string{{"network", "create", "--internal", "orchivio-net-r1"}, {"network", "rm", "-f", "orchivio-net-r1"}}
+	if !slices.EqualFunc(f.calls, want, slices.Equal) {
+		t.Fatalf("calls = %q, want %q", f.calls, want)
 	}
 }
 
