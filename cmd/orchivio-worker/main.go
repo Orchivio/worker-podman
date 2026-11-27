@@ -33,12 +33,14 @@ const (
 
 	readHeaderTimeout = 10 * time.Second
 
-	defaultServerAddr     = "localhost:7070"
-	defaultSandboxImage   = "ghcr.io/orchivio/adapter-claude-code:main"
-	defaultSandboxNetwork = "orchivio-sandbox"
-	defaultSandboxProxy   = "http://orchivio-proxy:8090"
-	defaultPollInterval   = 2 * time.Second
-	podmanBinary          = "podman"
+	defaultServerAddr    = "localhost:7070"
+	defaultSandboxImage  = "ghcr.io/orchivio/adapter-claude-code:main"
+	defaultProxyImage    = "ghcr.io/orchivio/worker-podman:main"
+	defaultEgressNetwork = "orchivio-egress"
+	proxyCAPath          = "/etc/orchivio/ca.pem"
+	defaultSandboxProxy  = "http://orchivio-proxy:8090"
+	defaultPollInterval  = 2 * time.Second
+	podmanBinary         = "podman"
 )
 
 func main() {
@@ -83,11 +85,7 @@ func runProxy() error {
 		APIKey:     os.Getenv("ANTHROPIC_API_KEY"),
 		OAuthToken: os.Getenv("CLAUDE_CODE_OAUTH_TOKEN"),
 	}
-	for _, a := range strings.Split(os.Getenv("ORCHIVIO_PROXY_ALLOW_CONNECT"), ",") {
-		if a = strings.TrimSpace(a); a != "" {
-			cfg.AllowConnect = append(cfg.AllowConnect, a)
-		}
-	}
+	cfg.AllowConnect = splitList(os.Getenv("ORCHIVIO_PROXY_ALLOW_CONNECT"))
 	if cfg.Routes, err = parseRoutes(os.Getenv("ORCHIVIO_PROXY_ROUTES")); err != nil {
 		return err
 	}
@@ -153,10 +151,10 @@ func runWorker() error {
 		WorkerID:     envOr("ORCHIVIO_WORKER_ID", host),
 		WorkDir:      envOr("ORCHIVIO_WORK_DIR", filepath.Join(home, ".orchivio", "work")),
 		Image:        envOr("ORCHIVIO_SANDBOX_IMAGE", defaultSandboxImage),
-		Network:      envOr("ORCHIVIO_SANDBOX_NETWORK", defaultSandboxNetwork),
 		ProxyURL:     envOr("ORCHIVIO_PROXY_URL", defaultSandboxProxy),
 		PollInterval: poll,
 	}
+	setProxyConfig(&cfg)
 	addr := envOr("ORCHIVIO_SERVER_ADDR", defaultServerAddr)
 	// ponytail: plaintext gRPC on one dev host; mTLS between worker and server comes later.
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -169,6 +167,37 @@ func runWorker() error {
 	slog.Info("worker starting", "server", addr, "worker", cfg.WorkerID, "work_dir", cfg.WorkDir, "image", cfg.Image)
 	r := runner.New(cfg, workerv1.NewWorkerServiceClient(conn), sandbox.Podman{Binary: podmanBinary})
 	return r.Loop(ctx)
+}
+
+// proxyPassEnv is handed from the worker's env to every run's proxy, if set.
+var proxyPassEnv = []string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ORCHIVIO_PROXY_UPSTREAM", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"}
+
+// setProxyConfig fills the per-run proxy settings from the environment.
+func setProxyConfig(cfg *runner.Config) {
+	cfg.ProxyImage = envOr("ORCHIVIO_PROXY_IMAGE", defaultProxyImage)
+	cfg.EgressNetwork = envOr("ORCHIVIO_EGRESS_NETWORK", defaultEgressNetwork)
+	cfg.AllowConnect = splitList(os.Getenv("ORCHIVIO_PROXY_ALLOW_CONNECT"))
+	cfg.ProxyEnv = map[string]string{}
+	for _, k := range proxyPassEnv {
+		if v := os.Getenv(k); v != "" {
+			cfg.ProxyEnv[k] = v
+		}
+	}
+	if ca := os.Getenv("ORCHIVIO_PROXY_CA_FILE"); ca != "" {
+		cfg.ProxyMounts = []sandbox.Mount{{HostPath: ca, ContainerPath: proxyCAPath, ReadOnly: true}}
+		cfg.ProxyEnv["SSL_CERT_FILE"] = proxyCAPath
+	}
+}
+
+// splitList splits a comma-separated list, dropping blanks.
+func splitList(raw string) []string {
+	var out []string
+	for _, a := range strings.Split(raw, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func envOr(key, fallback string) string {

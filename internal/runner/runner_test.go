@@ -59,13 +59,34 @@ type fakeServer struct {
 	// credErrAfter, if > 0, fails GetRepoCredentials from that call on.
 	credErrAfter int
 	credErr      error
+	// routeCreds answers GetRouteCredentials unless routeCredErr is set.
+	routeCreds     []*workerv1.RouteCredential
+	routeCredErr   error
+	routeCredCalls int
+	registered     chan struct{}
 }
 
 func (f *fakeServer) Register(_ context.Context, req *workerv1.RegisterRequest) (*workerv1.RegisterResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.registers = append(f.registers, req)
+	if f.registered != nil {
+		f.registered <- struct{}{}
+	}
 	return &workerv1.RegisterResponse{}, nil
+}
+
+func (f *fakeServer) GetRouteCredentials(_ context.Context, req *workerv1.GetRouteCredentialsRequest) (*workerv1.GetRouteCredentialsResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.routeCredCalls++
+	if req.GetRunId() != testRunID || req.GetWorkerId() != "w1" {
+		return nil, status.Error(codes.InvalidArgument, "wrong run or worker")
+	}
+	if f.routeCredErr != nil {
+		return nil, f.routeCredErr
+	}
+	return &workerv1.GetRouteCredentialsResponse{Credentials: f.routeCreds}, nil
 }
 
 func (f *fakeServer) LeaseRun(context.Context, *workerv1.LeaseRunRequest) (*workerv1.LeaseRunResponse, error) {
@@ -164,10 +185,16 @@ func dial(t *testing.T, srv *fakeServer) workerv1.WorkerServiceClient {
 }
 
 // fakeSandbox records the spec and runs fn in place of a container.
+// calls lists Pull/StartProxy/Run/StopProxy in order.
 type fakeSandbox struct {
-	spec    sandbox.Spec
-	fn      func(ctx context.Context, s sandbox.Spec, stdout, stderr io.Writer) error
-	orphans int
+	spec     sandbox.Spec
+	fn       func(ctx context.Context, s sandbox.Spec, stdout, stderr io.Writer) error
+	orphans  int
+	calls    []string
+	proxy    sandbox.ProxySpec
+	stops    [][2]string
+	pullErr  error
+	startErr error
 }
 
 func (f *fakeSandbox) RemoveOrphans(context.Context) error {
@@ -175,13 +202,24 @@ func (f *fakeSandbox) RemoveOrphans(context.Context) error {
 	return nil
 }
 
-func (f *fakeSandbox) StartProxy(context.Context, sandbox.ProxySpec) error { return nil }
+func (f *fakeSandbox) StartProxy(_ context.Context, p sandbox.ProxySpec) error {
+	f.calls = append(f.calls, "start-proxy")
+	f.proxy = p
+	return f.startErr
+}
 
-func (f *fakeSandbox) StopProxy(context.Context, string, string) {}
+func (f *fakeSandbox) StopProxy(_ context.Context, name, network string) {
+	f.calls = append(f.calls, "stop-proxy")
+	f.stops = append(f.stops, [2]string{name, network})
+}
 
-func (f *fakeSandbox) Pull(context.Context, string) error { return nil }
+func (f *fakeSandbox) Pull(_ context.Context, image string) error {
+	f.calls = append(f.calls, "pull "+image)
+	return f.pullErr
+}
 
 func (f *fakeSandbox) Run(ctx context.Context, s sandbox.Spec, stdout, stderr io.Writer) error {
+	f.calls = append(f.calls, "run")
 	f.spec = s
 	return f.fn(ctx, s, stdout, stderr)
 }
@@ -271,7 +309,8 @@ func newEnv(t *testing.T, fn func(ctx context.Context, s sandbox.Spec, stdout, s
 	}}
 	sb := &fakeSandbox{fn: fn}
 	work := filepath.Join(t.TempDir(), "work")
-	cfg := Config{WorkerID: "w1", WorkDir: work, Image: "img:dev", Network: "orchivio-sandbox",
+	cfg := Config{WorkerID: "w1", WorkDir: work, Image: "img:dev",
+		ProxyImage: "proxy:dev", EgressNetwork: "orchivio-egress",
 		ProxyURL: "http://orchivio-proxy:8090", PollInterval: 10 * time.Millisecond}
 	return &env{srv: srv, sb: sb, runner: New(cfg, dial(t, srv), sb), work: work, origin: origin}
 }

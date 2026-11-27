@@ -5,6 +5,7 @@ package runner
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -65,9 +66,15 @@ const (
 var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
 
 // Config holds the worker settings.
+// Each run gets its own proxy (ProxyImage) in its own network; the proxy
+// also joins EgressNetwork to reach the outside.
 type Config struct {
-	WorkerID, WorkDir, Image, Network, ProxyURL string
-	PollInterval                                time.Duration
+	WorkerID, WorkDir, Image, ProxyURL string
+	ProxyImage, EgressNetwork          string
+	ProxyEnv                           map[string]string
+	AllowConnect                       []string
+	ProxyMounts                        []sandbox.Mount
+	PollInterval                       time.Duration
 }
 
 // Runner executes one leased run at a time.
@@ -89,7 +96,7 @@ func (r *Runner) Loop(ctx context.Context) error {
 		slog.Warn("remove orphan sandboxes", "error", err)
 	}
 	for {
-		_, err := r.srv.Register(ctx, &workerv1.RegisterRequest{WorkerId: r.cfg.WorkerID, ContractVersion: contractVersion, Capacity: capacity})
+		_, err := r.srv.Register(ctx, &workerv1.RegisterRequest{WorkerId: r.cfg.WorkerID, ContractVersion: contractVersion, Capacity: capacity, Features: []string{featureSandboxRuns}})
 		if err == nil {
 			break
 		}
@@ -164,28 +171,44 @@ func (r *Runner) run(ctx context.Context, a *workerv1.RunAssignment, dir string)
 	if a.GetKind() != kindQuestion && a.GetKind() != kindTask {
 		return failed(fmt.Sprintf("unsupported run kind %q", a.GetKind()))
 	}
-	creds, err := r.credentials(ctx, a)
-	if errors.Is(err, errCancelled) {
-		return failed(msgCancelled)
+	repos, res := r.repos(ctx, a, dir)
+	if res != nil {
+		return res
 	}
-	if err != nil {
-		slog.Error("get repo credentials", "run", a.GetRunId(), "error", err)
-		return failed(msgCredentials)
+	image := cmp.Or(a.GetSandboxImage(), r.cfg.Image)
+	stop, res := r.startProxy(ctx, a, image)
+	if res != nil {
+		return res
 	}
-	repos, err := prepare(ctx, a, dir, creds)
-	if err != nil {
-		slog.Error("prepare repos", "run", a.GetRunId(), "error", err)
-		if errors.Is(err, errRepoFile) {
-			return failed(err.Error())
-		}
-		return failed(msgPrepare)
-	}
-	ev, sbErr := r.sandbox(ctx, a, dir, repos)
+	defer stop()
+	ev, sbErr := r.sandbox(ctx, a, dir, repos, image)
 	if ev == nil {
 		slog.Error("sandbox setup", "run", a.GetRunId(), "error", sbErr)
 		return failed(msgInternal)
 	}
 	return r.outcome(ctx, a, repos, ev, sbErr)
+}
+
+// repos fetches the repo credentials and prepares the clones; a non-nil
+// result is the run's outcome.
+func (r *Runner) repos(ctx context.Context, a *workerv1.RunAssignment, dir string) ([]preparedRepo, *workerv1.CompleteRunRequest) {
+	creds, err := r.credentials(ctx, a)
+	if errors.Is(err, errCancelled) {
+		return nil, failed(msgCancelled)
+	}
+	if err != nil {
+		slog.Error("get repo credentials", "run", a.GetRunId(), "error", err)
+		return nil, failed(msgCredentials)
+	}
+	repos, err := prepare(ctx, a, dir, creds)
+	if err != nil {
+		slog.Error("prepare repos", "run", a.GetRunId(), "error", err)
+		if errors.Is(err, errRepoFile) {
+			return nil, failed(err.Error())
+		}
+		return nil, failed(msgPrepare)
+	}
+	return repos, nil
 }
 
 // errCancelled means the server flagged the run for cancellation.
@@ -319,8 +342,8 @@ var errTimeout = errors.New("runner: run exceeded max duration")
 
 // sandbox runs the agent and returns what it reported. A nil *observed
 // means the sandbox could not be set up at all.
-func (r *Runner) sandbox(ctx context.Context, a *workerv1.RunAssignment, dir string, repos []preparedRepo) (*observed, error) {
-	spec := r.spec(a, repos)
+func (r *Runner) sandbox(ctx context.Context, a *workerv1.RunAssignment, dir string, repos []preparedRepo, image string) (*observed, error) {
+	spec := r.spec(a, repos, image)
 	stdin, err := protojson.Marshal(spec.runSpec)
 	if err != nil {
 		return nil, err
@@ -381,7 +404,7 @@ type runSpecs struct {
 	sandbox sandbox.Spec
 }
 
-func (r *Runner) spec(a *workerv1.RunAssignment, repos []preparedRepo) runSpecs {
+func (r *Runner) spec(a *workerv1.RunAssignment, repos []preparedRepo, image string) runSpecs {
 	rs := &pluginv1.RunSpec{}
 	if a.GetSpec() != nil {
 		rs = proto.Clone(a.GetSpec()).(*pluginv1.RunSpec)
@@ -401,16 +424,17 @@ func (r *Runner) spec(a *workerv1.RunAssignment, repos []preparedRepo) runSpecs 
 	if timeout <= 0 {
 		timeout = defaultMaxDuration
 	}
+	env := map[string]string{
+		"ANTHROPIC_BASE_URL": r.cfg.ProxyURL,
+		"ANTHROPIC_API_KEY":  apiKeyPlaceholder,
+		"HTTPS_PROXY":        r.cfg.ProxyURL,
+		"HTTP_PROXY":         r.cfg.ProxyURL,
+		"NO_PROXY":           proxyHost,
+	}
+	rs.Instructions += r.addRoutes(a, env)
 	return runSpecs{runSpec: rs, sandbox: sandbox.Spec{
-		Name: sandbox.ContainerPrefix + a.GetRunId(), Image: r.cfg.Image, Network: r.cfg.Network, Mounts: mounts,
-		Env: map[string]string{
-			"ANTHROPIC_BASE_URL": r.cfg.ProxyURL,
-			"ANTHROPIC_API_KEY":  apiKeyPlaceholder,
-			"HTTPS_PROXY":        r.cfg.ProxyURL,
-			"HTTP_PROXY":         r.cfg.ProxyURL,
-			"NO_PROXY":           proxyHost,
-		},
-		Timeout: timeout,
+		Name: sandbox.ContainerPrefix + a.GetRunId(), Image: image, Network: sandbox.NetworkPrefix + a.GetRunId(),
+		Mounts: mounts, Env: env, Timeout: timeout,
 	}}
 }
 
