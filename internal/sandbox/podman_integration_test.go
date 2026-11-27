@@ -36,13 +36,22 @@ func TestProxyIsolationIT(t *testing.T) {
 		}
 	}
 	id := strconv.FormatInt(time.Now().UnixNano(), 36)
-	a, b := itProxy(t, p, image, "a"+id), itProxy(t, p, image, "b"+id)
+	a := itProxy(t, p, image, "a"+id, "")
+	aIP := strings.TrimSpace(mustPodman(t, "inspect", "-f",
+		`{{(index .NetworkSettings.Networks "`+itEgress+`").IPAddress}}`, a.Name))
+	// B's allowlist names A directly: the proxy itself must still refuse it.
+	b := itProxy(t, p, image, "b"+id, a.Name+":8090,"+aIP+":8090")
 
 	if out, err := curlIn(b.Network, "http://"+a.Name+":8090/healthz"); err == nil {
 		t.Fatalf("network B reached proxy A: %s", out)
 	}
 	if out, err := curlIn(b.Network, "http://"+ProxyAlias+":8090/healthz"); err != nil || out != "200" {
 		t.Fatalf("proxy B via alias: out %q err %v, want 200", out, err)
+	}
+	for _, target := range []string{a.Name, aIP} {
+		if out := connectVia(b.Network, target+":8090"); out != "403" {
+			t.Fatalf("CONNECT via proxy B to proxy A at %s: got %q, want 403", target, out)
+		}
 	}
 
 	p.StopProxy(ctx, a.Name, a.Network)
@@ -53,10 +62,10 @@ func TestProxyIsolationIT(t *testing.T) {
 	}
 }
 
-func itProxy(t *testing.T, p Podman, image, id string) ProxySpec {
+func itProxy(t *testing.T, p Podman, image, id, allowConnect string) ProxySpec {
 	t.Helper()
 	s := ProxySpec{Name: ProxyPrefix + id, Network: NetworkPrefix + id, EgressNetwork: itEgress, Image: image,
-		Env: map[string]string{"ANTHROPIC_API_KEY": "dummy"}}
+		Env: map[string]string{"ANTHROPIC_API_KEY": "dummy", "ORCHIVIO_PROXY_ALLOW_CONNECT": allowConnect}}
 	if err := p.StartProxy(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +77,15 @@ func curlIn(network, url string) (string, error) {
 	out, err := exec.Command("podman", "run", "--rm", "--network", network, itCurlImage,
 		"-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5", url).Output()
 	return strings.TrimSpace(string(out)), err
+}
+
+// connectVia asks the run proxy in network for a CONNECT tunnel to target
+// and returns the proxy's CONNECT status code.
+func connectVia(network, target string) string {
+	out, _ := exec.Command("podman", "run", "--rm", "--network", network, itCurlImage,
+		"-s", "-o", "/dev/null", "-w", "%{http_connect}", "--max-time", "5",
+		"-p", "-x", "http://"+ProxyAlias+":8090", "http://"+target+"/healthz").Output()
+	return strings.TrimSpace(string(out))
 }
 
 func mustPodman(t *testing.T, args ...string) string {

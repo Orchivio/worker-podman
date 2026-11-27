@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log"
@@ -29,7 +30,14 @@ type Config struct {
 	AllowConnect []string // exact host:port entries for CONNECT
 	Routes       []Route
 	Transport    http.RoundTripper // nil: clone of http.DefaultTransport (honours HTTPS_PROXY)
+	// InterfaceAddrs lists the proxy's own addresses; CONNECT refuses targets
+	// inside their subnets. nil: net.InterfaceAddrs. Tests replace it.
+	InterfaceAddrs func() ([]net.Addr, error)
 }
+
+// errLocalTarget marks a CONNECT target that resolves to loopback, the
+// unspecified address or a subnet the proxy sits in (e.g. other runs' proxies).
+var errLocalTarget = errors.New("proxy: target resolves to a local address")
 
 // ErrorLogger routes net/http error logs (which may contain request details)
 // through slog at error level.
@@ -125,10 +133,14 @@ func New(cfg Config) http.Handler {
 	}
 	routes := newRouteHandlers(cfg.Routes, transport)
 	rp := newUpstreamProxy(cfg, transport)
+	localAddrs := cfg.InterfaceAddrs
+	if localAddrs == nil {
+		localAddrs = net.InterfaceAddrs
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodConnect:
-			connect(w, r, allowed)
+			connect(w, r, allowed, localAddrs)
 		case !r.URL.IsAbs() && r.URL.Path == healthPath:
 			io.WriteString(w, "ok")
 		case !r.URL.IsAbs() && strings.HasPrefix(r.URL.Path, routesPrefix):
@@ -141,9 +153,18 @@ func New(cfg Config) http.Handler {
 	})
 }
 
-func connect(w http.ResponseWriter, r *http.Request, allowed map[string]bool) {
+func connect(w http.ResponseWriter, r *http.Request, allowed map[string]bool, localAddrs func() ([]net.Addr, error)) {
 	if !allowed[strings.ToLower(r.Host)] {
 		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	addrs, err := vettedAddrs(r.Context(), r.Host, localAddrs)
+	if errors.Is(err, errLocalTarget) {
+		http.Error(w, "forbidden: local target", http.StatusForbidden)
+		return
+	}
+	if err != nil {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
 	hj, ok := w.(http.Hijacker)
@@ -151,7 +172,8 @@ func connect(w http.ResponseWriter, r *http.Request, allowed map[string]bool) {
 		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
 		return
 	}
-	target, err := net.DialTimeout("tcp", r.Host, dialTimeout)
+	// Dial the vetted IPs, not the name, so a second lookup cannot rebind it.
+	target, err := dialFirst(addrs)
 	if err != nil {
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
@@ -173,4 +195,53 @@ func connect(w http.ResponseWriter, r *http.Request, allowed map[string]bool) {
 	client.Close()
 	target.Close()
 	<-done
+}
+
+// vettedAddrs resolves hostport once and returns its ip:port addresses, or
+// errLocalTarget if any of them is local (see errLocalTarget).
+func vettedAddrs(ctx context.Context, hostport string, localAddrs func() ([]net.Addr, error)) ([]string, error) {
+	host, port, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	local, err := localAddrs()
+	if err != nil {
+		return nil, errLocalTarget // fail closed
+	}
+	addrs := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		if isLocal(ip.IP, local) {
+			return nil, errLocalTarget
+		}
+		addrs = append(addrs, net.JoinHostPort(ip.String(), port))
+	}
+	return addrs, nil
+}
+
+func isLocal(ip net.IP, local []net.Addr) bool {
+	if ip.IsLoopback() || ip.IsUnspecified() {
+		return true
+	}
+	for _, a := range local {
+		if n, ok := a.(*net.IPNet); ok && n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// dialFirst returns a connection to the first address that answers.
+func dialFirst(addrs []string) (net.Conn, error) {
+	err := errors.New("proxy: no address to dial")
+	for _, a := range addrs {
+		var c net.Conn
+		if c, err = net.DialTimeout("tcp", a, dialTimeout); err == nil {
+			return c, nil
+		}
+	}
+	return nil, err
 }
