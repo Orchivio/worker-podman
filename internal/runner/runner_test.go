@@ -175,6 +175,12 @@ func (f *fakeSandbox) RemoveOrphans(context.Context) error {
 	return nil
 }
 
+func (f *fakeSandbox) StartProxy(context.Context, sandbox.ProxySpec) error { return nil }
+
+func (f *fakeSandbox) StopProxy(context.Context, string, string) {}
+
+func (f *fakeSandbox) Pull(context.Context, string) error { return nil }
+
 func (f *fakeSandbox) Run(ctx context.Context, s sandbox.Spec, stdout, stderr io.Writer) error {
 	f.spec = s
 	return f.fn(ctx, s, stdout, stderr)
