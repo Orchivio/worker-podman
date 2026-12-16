@@ -63,7 +63,9 @@ func Env(home string) []string {
 		env = append(env, kv)
 	}
 	for _, key := range passthrough {
-		if value, ok := os.LookupEnv(key); ok {
+		// Empty counts as unset: compose sets "" without a CA file, and
+		// git (GnuTLS) then fails every https URL.
+		if value := os.Getenv(key); strings.TrimSpace(value) != "" {
 			env = append(env, key+"="+value)
 		}
 	}
