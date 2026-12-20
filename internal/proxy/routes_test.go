@@ -99,6 +99,10 @@ func TestRouteRejectsDotSegments(t *testing.T) {
 		"/routes/nexus/a/./b",
 		"/routes/nexus/a/..%5C..%5Cetc",
 		"/routes/nexus%2F..%2Fx",
+		"/routes/nexus/..;/..;/etc",
+		"/routes/nexus/a/.;x=1/b",
+		"/routes/nexus/%252e%252e/etc",
+		"/routes/nexus/a%252F..%252Fetc",
 	}
 	for _, in := range cases {
 		t.Run(in, func(t *testing.T) {
@@ -111,6 +115,14 @@ func TestRouteRejectsDotSegments(t *testing.T) {
 				t.Fatalf("target was hit with path %q", seen.path)
 			}
 		})
+	}
+}
+
+func TestRouteKeepsEncodedPercent(t *testing.T) {
+	h, seen := routeFixture(t, "/repository/maven/", nil)
+	rec := doRoute(h, "/routes/nexus/100%25/a;v=1.pom", nil)
+	if rec.Code == http.StatusBadRequest || seen.path != "/repository/maven/100%/a;v=1.pom" {
+		t.Fatalf("status=%d path=%q", rec.Code, seen.path)
 	}
 }
 

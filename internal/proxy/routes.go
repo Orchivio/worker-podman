@@ -170,12 +170,24 @@ func routeRest(u *url.URL, name string) (string, bool) {
 		return "", false
 	}
 	decoded, err := url.PathUnescape(rest)
-	if err != nil {
+	if err != nil || hasDotSegment(decoded) {
 		return "", false
 	}
-	segments := strings.FieldsFunc(decoded, func(c rune) bool { return c == '/' || c == '\\' })
-	if slices.Contains(segments, ".") || slices.Contains(segments, "..") {
+	// a target that decodes once more must not find one either (%252e%252e)
+	if twice, err := url.PathUnescape(decoded); err == nil && hasDotSegment(twice) {
 		return "", false
 	}
 	return rest, true
+}
+
+func hasDotSegment(path string) bool {
+	segments := strings.FieldsFunc(path, func(c rune) bool { return c == '/' || c == '\\' })
+	return slices.ContainsFunc(segments, isDotSegment)
+}
+
+// isDotSegment reports "." or "..", also with a ";params" suffix that
+// servers like Tomcat strip before resolving the path.
+func isDotSegment(seg string) bool {
+	seg, _, _ = strings.Cut(seg, ";")
+	return seg == "." || seg == ".."
 }
