@@ -209,7 +209,9 @@ func vettedAddrs(ctx context.Context, hostport string, localAddrs func() ([]net.
 	if err != nil {
 		return nil, err
 	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	lookupCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
 	if err != nil {
 		return nil, err
 	}
