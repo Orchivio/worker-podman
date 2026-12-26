@@ -33,6 +33,19 @@ func TestEnvOmitsCASettingsWhenUnset(t *testing.T) {
 	}
 }
 
+// Compose's ${ORCHIVIO_CA_FILE:+...} yields an empty value when no CA file is
+// set; git (GnuTLS) then fails every https URL, so empty counts as unset.
+func TestEnvOmitsCASettingsWhenEmpty(t *testing.T) {
+	t.Setenv("GIT_SSL_CAINFO", "")
+	t.Setenv("GIT_SSL_CAPATH", " ")
+
+	for _, kv := range Env("/h") {
+		if strings.HasPrefix(kv, "GIT_SSL_CA") {
+			t.Errorf("unexpected %q", kv)
+		}
+	}
+}
+
 func TestEnvStillDropsOtherGitVars(t *testing.T) {
 	t.Setenv("GIT_DIR", "/evil")
 	t.Setenv("GIT_CONFIG_PARAMETERS", "'core.x=y'")
