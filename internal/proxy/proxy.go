@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -78,17 +79,15 @@ func validScheme(u *url.URL) bool {
 func withOAuthBeta(h http.Header) {
 	var tokens []string
 	for _, line := range h.Values("anthropic-beta") {
-		for _, t := range strings.Split(line, ",") {
+		for t := range strings.SplitSeq(line, ",") {
 			if t = strings.TrimSpace(t); t != "" {
 				tokens = append(tokens, t)
 			}
 		}
 	}
-	for _, t := range tokens {
-		if t == oauthBetaValue {
-			h.Set("anthropic-beta", strings.Join(tokens, ","))
-			return
-		}
+	if slices.Contains(tokens, oauthBetaValue) {
+		h.Set("anthropic-beta", strings.Join(tokens, ","))
+		return
 	}
 	h.Set("anthropic-beta", strings.Join(append(tokens, oauthBetaValue), ","))
 }

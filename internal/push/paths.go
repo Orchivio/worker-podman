@@ -29,7 +29,7 @@ func pathAllowed(p string, allowed, forbidden []string) bool {
 	if p == "" || path.IsAbs(p) || path.Clean(p) != p {
 		return false
 	}
-	for _, seg := range strings.Split(p, "/") {
+	for seg := range strings.SplitSeq(p, "/") {
 		if seg == ".." || seg == "." || strings.EqualFold(seg, ".git") {
 			return false
 		}
