@@ -220,7 +220,7 @@ func checkSize(ctx context.Context, g *git, parent string, maxLines int) error {
 		return err
 	}
 	total := 0
-	for _, entry := range strings.Split(out, "\x00") {
+	for entry := range strings.SplitSeq(out, "\x00") {
 		added, rest, _ := strings.Cut(entry, "\t")
 		deleted, _, _ := strings.Cut(rest, "\t")
 		a, _ := strconv.Atoi(added) // "-" (binary) → 0

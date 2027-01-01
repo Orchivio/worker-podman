@@ -143,7 +143,7 @@ func TestPushIgnoresAgentGitDir(t *testing.T) {
 	if exists(hookMarker) || exists(fsmonitorMarker) {
 		t.Fatal("agent-controlled hook or fsmonitor ran on the host")
 	}
-	for _, p := range strings.Split(hostGit(t, f.remote, "ls-tree", "-r", "--name-only", testBranch), "\n") {
+	for p := range strings.SplitSeq(hostGit(t, f.remote, "ls-tree", "-r", "--name-only", testBranch), "\n") {
 		if p == ".git" || strings.HasPrefix(p, ".git/") {
 			t.Fatalf("agent .git committed: %s", p)
 		}

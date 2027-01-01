@@ -192,7 +192,7 @@ func setProxyConfig(cfg *runner.Config) {
 // splitList splits a comma-separated list, dropping blanks.
 func splitList(raw string) []string {
 	var out []string
-	for _, a := range strings.Split(raw, ",") {
+	for a := range strings.SplitSeq(raw, ",") {
 		if a = strings.TrimSpace(a); a != "" {
 			out = append(out, a)
 		}
